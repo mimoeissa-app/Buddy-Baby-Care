@@ -1,1 +1,109 @@
+name: Update version.json
 
+# Runs when an .apk in the repo root changes, or by hand from the Actions tab.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.apk'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-version-json
+  cancel-in-progress: false
+
+jobs:
+  update:
+    # Never react to the action's own commits.
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Find aapt
+        run: |
+          set -e
+          AAPT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$AAPT" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq aapt
+            AAPT=$(command -v aapt)
+          fi
+          echo "Using $AAPT"
+          echo "AAPT=$AAPT" >> "$GITHUB_ENV"
+
+      - name: Build version.json from the newest APK
+        run: |
+          set -e
+          python3 - <<'PY'
+          import glob, json, os, re, subprocess, sys
+          from urllib.parse import quote
+
+          aapt = os.environ["AAPT"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          branch = "main"
+          package = "com.demo.buddy"
+
+          apks = sorted(glob.glob("*.apk"))
+          if not apks:
+              sys.exit("ERROR: no .apk file found in the repo root")
+
+          found = []
+          for f in apks:
+              r = subprocess.run([aapt, "dump", "badging", f], capture_output=True, text=True)
+              m = re.search(
+                  r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']*)'",
+                  r.stdout, re.M)
+              if r.returncode != 0 or not m:
+                  sys.exit("ERROR: could not read version from " + f)
+              name, code, vname = m.group(1), int(m.group(2)), m.group(3)
+              print("%s: package=%s versionCode=%d versionName=%s" % (f, name, code, vname))
+              if name != package:
+                  print("  skipped (package is not %s)" % package)
+                  continue
+              stamp = subprocess.run(["git", "log", "-1", "--format=%ct", "--", f],
+                                     capture_output=True, text=True).stdout.strip()
+              found.append((code, f, vname, int(stamp or 0)))
+
+          if not found:
+              sys.exit("ERROR: no APK with package " + package)
+
+          top = max(x[0] for x in found)
+          # Highest versionCode wins. If several files share it, the most recently committed one wins.
+          best = sorted((x for x in found if x[0] == top), key=lambda x: (x[3], x[1]))
+          if len(best) > 1:
+              print("WARNING: several APKs share versionCode %d, using the newest commit: %s" % (top, best[-1][1]))
+          code, fname, vname, _ = best[-1]
+
+          data = {
+              "versionCode": code,
+              "versionName": vname,
+              "url": "https://raw.githubusercontent.com/%s/%s/%s" % (repo, branch, quote(fname)),
+          }
+          with open("version.json", "w", encoding="utf-8") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\n")
+          print("Wrote version.json:")
+          print(open("version.json", encoding="utf-8").read())
+          PY
+
+      - name: Commit version.json if it changed
+        run: |
+          set -e
+          if [ -z "$(git status --porcelain -- version.json)" ]; then
+            echo "version.json already up to date, nothing to commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.json
+          git commit -m "Update version.json [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main
